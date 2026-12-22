@@ -10,11 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	kmstypes "github.com/aws/aws-sdk-go-v2/service/kms/types"
-	"github.com/cosmos/cosmos-sdk/codec/types"
 	"github.com/cosmos/cosmos-sdk/crypto/keyring"
-	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
-	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	"github.com/cosmos/cosmos-sdk/types/tx/signing"
 	dcrsecp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
 	secp256k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
@@ -48,6 +45,7 @@ func newMockKMSClient(t *testing.T) *mockKMSClient {
 func (m *mockKMSClient) GetPublicKey(ctx context.Context, input *kms.GetPublicKeyInput, opts ...func(*kms.Options)) (*kms.GetPublicKeyOutput, error) {
 	return &kms.GetPublicKeyOutput{
 		KeyId:     aws.String(m.keyID),
+		KeySpec:   kmstypes.KeySpecEccSecgP256k1,
 		PublicKey: m.pubKeyDER,
 	}, nil
 }
@@ -99,72 +97,20 @@ type testKeyring struct {
 
 func newTestKeyring(t *testing.T, keyName string) *testKeyring {
 	mock := newMockKMSClient(t)
+	return &testKeyring{kmsKeyring: loadTestKeyring(t, keyName, mock), mock: mock}
+}
 
+func loadTestKeyring(t *testing.T, keyName string, client kmsAPI) *kmsKeyring {
 	k := &kmsKeyring{
-		ctx: context.Background(),
+		ctx:    context.Background(),
+		client: client,
 		config: Config{
 			Region:  "us-east-1",
 			KeyName: keyName,
 		},
 	}
-
-	// Manually load key using mock
-	output, err := mock.GetPublicKey(context.Background(), &kms.GetPublicKeyInput{
-		KeyId: aws.String(keyName),
-	})
-	require.NoError(t, err)
-
-	pubKey, err := kmsPubKeyToCosmos(output.PublicKey)
-	require.NoError(t, err)
-
-	anyPub, err := codecNewAnyWithValue(pubKey)
-	require.NoError(t, err)
-
-	k.keyID = aws.ToString(output.KeyId)
-	k.pubKey = pubKey
-	k.addr = sdk.AccAddress(pubKey.Address()).String()
-	k.record = &keyring.Record{
-		Name:   keyName,
-		PubKey: anyPub,
-		Item:   &keyring.Record_Offline_{Offline: &keyring.Record_Offline{}},
-	}
-
-	return &testKeyring{kmsKeyring: k, mock: mock}
-}
-
-func codecNewAnyWithValue(pubKey cryptotypes.PubKey) (*types.Any, error) {
-	return types.NewAnyWithValue(pubKey)
-}
-
-// Sign override to use mock client
-func (tk *testKeyring) Sign(uid string, msg []byte, mode signing.SignMode) ([]byte, cryptotypes.PubKey, error) {
-	if uid != tk.config.KeyName {
-		return nil, nil, sdkerrors.ErrKeyNotFound
-	}
-
-	sigResp, err := tk.mock.Sign(tk.ctx, &kms.SignInput{
-		KeyId:            aws.String(tk.keyID),
-		Message:          msg,
-		MessageType:      kmstypes.MessageTypeRaw,
-		SigningAlgorithm: kmstypes.SigningAlgorithmSpecEcdsaSha256,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	signature, err := derSignatureToSecp(sigResp.Signature)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return signature, tk.pubKey, nil
-}
-
-func (tk *testKeyring) SignByAddress(address sdk.Address, msg []byte, signMode signing.SignMode) ([]byte, cryptotypes.PubKey, error) {
-	if address.String() != tk.addr {
-		return nil, nil, sdkerrors.ErrKeyNotFound
-	}
-	return tk.Sign(tk.config.KeyName, msg, signMode)
+	require.NoError(t, k.loadKey())
+	return k
 }
 
 func TestBackend(t *testing.T) {
