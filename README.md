@@ -7,6 +7,7 @@ A minimal Go library that provides an AWS KMS-backed keyring implementation for 
 - **AWS KMS Integration**: Sign transactions using keys stored in AWS KMS
 - **Cosmos SDK Compatible**: Implements the `keyring.Keyring` interface
 - **secp256k1 Support**: Full support for secp256k1 curve used by Celestia and other Cosmos chains
+- **ML-DSA-65 Support**: Post-quantum ML-DSA-65 (FIPS 204) keys, detected automatically from the KMS key spec
 - **Minimal Permissions**: Only requires `kms:GetPublicKey` and `kms:Sign` permissions
 - **Single Key Design**: Simple configuration with one pre-configured KMS key
 
@@ -34,6 +35,16 @@ KEY_ID=$(aws kms create-key \
 aws kms create-alias \
   --alias-name alias/my-celestia-key \
   --target-key-id "$KEY_ID"
+```
+
+Or create a post-quantum ML-DSA-65 key:
+
+```bash
+KEY_ID=$(aws kms create-key \
+  --key-spec ML_DSA_65 \
+  --key-usage SIGN_VERIFY \
+  --query 'KeyMetadata.KeyId' \
+  --output text)
 ```
 
 ### Basic Setup
@@ -87,6 +98,17 @@ type Config struct {
 }
 ```
 
+## ML-DSA-65 Keys
+
+The keyring reads the key spec from `GetPublicKey` and handles `ML_DSA_65` keys without extra configuration. This follows Celestia's [ADR-035](https://github.com/celestiaorg/celestia-app/blob/main/docs/architecture/adr-035-post-quantum-user-accounts.md):
+
+- The public key is the Cosmos SDK `mldsa65.PubKey` (`/cosmos.crypto.mldsa65.PubKey`) from the Celestia cosmos-sdk fork, which celestia-app registers.
+- The address is `SHA256(pubkey)[:20]`, as in upstream Cosmos SDK.
+- Signing uses `ML_DSA_SHAKE_256`, which is pure ML-DSA with an empty context. Messages of 4096 bytes or less are sent as `RAW`. Longer messages are sent as an `EXTERNAL_MU`, which gives the same signature. Every signature is checked against the public key before it is returned.
+- `ML_DSA_44` and `ML_DSA_87` keys are rejected, because Celestia supports only ML-DSA-65.
+
+> **Note:** Celestia app v13 ships ML-DSA-65 accounts turned off. The chain rejects transactions signed with these keys until governance sets `ml_dsa_65_enabled` in `x/pqaccount`.
+
 ## Keyring Operations
 
 ### Supported Operations
@@ -99,7 +121,7 @@ type Config struct {
 | `KeyByAddress(address)` | Gets the key if address matches |
 | `Sign(uid, msg, signMode)` | Signs a message using KMS |
 | `SignByAddress(address, msg, signMode)` | Signs by address |
-| `SupportedAlgorithms()` | Returns secp256k1 |
+| `SupportedAlgorithms()` | Returns secp256k1, or `ml_dsa_65` for an ML-DSA-65 key |
 
 ### Unsupported Operations
 

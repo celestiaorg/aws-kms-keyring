@@ -31,15 +31,22 @@ type Config struct {
 	KeyName  string // The KMS key alias (e.g., "alias/my-key")
 }
 
+// kmsAPI is the subset of the KMS client used by the keyring.
+type kmsAPI interface {
+	GetPublicKey(context.Context, *kms.GetPublicKeyInput, ...func(*kms.Options)) (*kms.GetPublicKeyOutput, error)
+	Sign(context.Context, *kms.SignInput, ...func(*kms.Options)) (*kms.SignOutput, error)
+}
+
 type kmsKeyring struct {
 	ctx    context.Context
-	client *kms.Client
+	client kmsAPI
 	config Config
 
-	keyID  string
-	record *keyring.Record
-	pubKey cryptotypes.PubKey
-	addr   string
+	keyID   string
+	keySpec kmstypes.KeySpec
+	record  *keyring.Record
+	pubKey  cryptotypes.PubKey
+	addr    string
 }
 
 // NewKMSKeyring creates a new AWS KMS-backed keyring with a single configured key.
@@ -86,7 +93,7 @@ func (k *kmsKeyring) loadKey() error {
 		return fmt.Errorf("get public key: %w", err)
 	}
 
-	pubKey, err := kmsPubKeyToCosmos(pkResp.PublicKey)
+	pubKey, err := kmsPubKeyToCosmos(pkResp.KeySpec, pkResp.PublicKey)
 	if err != nil {
 		return err
 	}
@@ -97,6 +104,7 @@ func (k *kmsKeyring) loadKey() error {
 	}
 
 	k.keyID = aws.ToString(pkResp.KeyId)
+	k.keySpec = pkResp.KeySpec
 	k.pubKey = pubKey
 	k.addr = sdk.AccAddress(pubKey.Address()).String()
 	k.record = &keyring.Record{
@@ -108,12 +116,26 @@ func (k *kmsKeyring) loadKey() error {
 	return nil
 }
 
-func kmsPubKeyToCosmos(derBytes []byte) (cryptotypes.PubKey, error) {
-	pub, err := secp256k1x509.PublicKeyFromX509DER(derBytes)
-	if err != nil {
-		return nil, err
+func isMLDSA(spec kmstypes.KeySpec) bool {
+	return spec == kmstypes.KeySpecMlDsa65
+}
+
+func kmsPubKeyToCosmos(spec kmstypes.KeySpec, derBytes []byte) (cryptotypes.PubKey, error) {
+	switch {
+	case isMLDSA(spec):
+		return mldsa65PubKeyFromDER(derBytes)
+	case spec == kmstypes.KeySpecMlDsa44 || spec == kmstypes.KeySpecMlDsa87:
+		return nil, fmt.Errorf("unsupported kms key spec %q: Celestia supports only ML_DSA_65", spec)
+	// An empty spec is treated as secp256k1 for KMS emulators that omit it.
+	case spec == kmstypes.KeySpecEccSecgP256k1 || spec == "":
+		pub, err := secp256k1x509.PublicKeyFromX509DER(derBytes)
+		if err != nil {
+			return nil, err
+		}
+		return &secp256k1.PubKey{Key: pub.ToBytes()}, nil
+	default:
+		return nil, fmt.Errorf("unsupported kms key spec %q", spec)
 	}
-	return &secp256k1.PubKey{Key: pub.ToBytes()}, nil
 }
 
 func (k *kmsKeyring) Backend() string { return "kms" }
@@ -123,8 +145,24 @@ func (k *kmsKeyring) List() ([]*keyring.Record, error) {
 }
 
 func (k *kmsKeyring) SupportedAlgorithms() (keyring.SigningAlgoList, keyring.SigningAlgoList) {
+	if isMLDSA(k.keySpec) {
+		algos := keyring.SigningAlgoList{kmsOnlyAlgo{name: hd.PubKeyType(k.pubKey.Type())}}
+		return algos, algos
+	}
 	algos := keyring.SigningAlgoList{hd.Secp256k1}
 	return algos, algos
+}
+
+// kmsOnlyAlgo names a signing algorithm whose keys live only in KMS: they
+// cannot be derived or generated locally.
+type kmsOnlyAlgo struct{ name hd.PubKeyType }
+
+func (a kmsOnlyAlgo) Name() hd.PubKeyType { return a.name }
+func (a kmsOnlyAlgo) Derive() hd.DeriveFn {
+	return func(string, string, string) ([]byte, error) { return nil, errUnsupportedKMSOp }
+}
+func (a kmsOnlyAlgo) Generate() hd.GenerateFn {
+	return func([]byte) cryptotypes.PrivKey { return nil }
 }
 
 func (k *kmsKeyring) Key(uid string) (*keyring.Record, error) {
@@ -146,6 +184,10 @@ func (k *kmsKeyring) Sign(uid string, msg []byte, _ signing.SignMode) ([]byte, c
 		return nil, nil, sdkerrors.ErrKeyNotFound
 	}
 
+	if isMLDSA(k.keySpec) {
+		return k.signMLDSA(msg)
+	}
+
 	sigResp, err := k.client.Sign(k.ctx, &kms.SignInput{
 		KeyId:            aws.String(k.keyID),
 		Message:          msg,
@@ -162,6 +204,31 @@ func (k *kmsKeyring) Sign(uid string, msg []byte, _ signing.SignMode) ([]byte, c
 	}
 
 	return signature, k.pubKey, nil
+}
+
+// signMLDSA signs msg with pure ML-DSA (empty context). KMS accepts at most
+// 4096 bytes of RAW message, so longer messages are sent as the external mu,
+// which yields the same signature.
+func (k *kmsKeyring) signMLDSA(msg []byte) ([]byte, cryptotypes.PubKey, error) {
+	input := &kms.SignInput{
+		KeyId:            aws.String(k.keyID),
+		Message:          msg,
+		MessageType:      kmstypes.MessageTypeRaw,
+		SigningAlgorithm: kmstypes.SigningAlgorithmSpecMlDsaShake256,
+	}
+	if len(msg) > kmsMaxRawMessageSize {
+		input.Message = mlDSAExternalMu(k.pubKey.Bytes(), msg)
+		input.MessageType = kmstypes.MessageTypeExternalMu
+	}
+
+	sigResp, err := k.client.Sign(k.ctx, input)
+	if err != nil {
+		return nil, nil, fmt.Errorf("kms sign: %w", err)
+	}
+	if !k.pubKey.VerifySignature(msg, sigResp.Signature) {
+		return nil, nil, errors.New("kms sign: ml-dsa signature does not verify")
+	}
+	return sigResp.Signature, k.pubKey, nil
 }
 
 func (k *kmsKeyring) SignByAddress(address sdk.Address, msg []byte, signMode signing.SignMode) ([]byte, cryptotypes.PubKey, error) {
