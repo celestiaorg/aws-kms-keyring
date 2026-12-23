@@ -173,7 +173,7 @@ func (k *kmsKeyring) Key(uid string) (*keyring.Record, error) {
 }
 
 func (k *kmsKeyring) KeyByAddress(address sdk.Address) (*keyring.Record, error) {
-	if address.String() != k.addr {
+	if address == nil || address.String() != k.addr {
 		return nil, sdkerrors.ErrKeyNotFound
 	}
 	return k.record, nil
@@ -232,7 +232,7 @@ func (k *kmsKeyring) signMLDSA(msg []byte) ([]byte, cryptotypes.PubKey, error) {
 }
 
 func (k *kmsKeyring) SignByAddress(address sdk.Address, msg []byte, signMode signing.SignMode) ([]byte, cryptotypes.PubKey, error) {
-	if address.String() != k.addr {
+	if address == nil || address.String() != k.addr {
 		return nil, nil, sdkerrors.ErrKeyNotFound
 	}
 	return k.Sign(k.config.KeyName, msg, signMode)
